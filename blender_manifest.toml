@@ -1,0 +1,39 @@
+schema_version = "1.0.0"
+
+id = "blender_outwars"
+version = "0.1.0"
+name = "Blender Outwars"
+tagline = "Outwars .DPC/.TPC/.MC model, texture, animation, glTF & audit tools"
+maintainer = "Coda Lilitari & OpenOutwars Contributors"
+type = "add-on"
+
+website = "https://github.com/CodaLilitari/OpenOutwars"
+tags = ["Import-Export", "Pipeline"]
+
+blender_version_min = "4.2.0"
+
+license = [
+    "SPDX:GPL-3.0-or-later",
+]
+
+copyright = [
+    "2026 Andrei Kiralv (Richard Andrei Pemberton) and OpenOutwars Contributors",
+]
+
+# Optional platform wheels (e.g. Apache-2.0 `owformats` PyO3 wheels) populated
+# by `tools/build_extension.py --wheels-dir <dir>` when producing platform builds.
+# When empty, blender_outwars uses its built-in pure-Python + NumPy backend.
+wheels = []
+
+[permissions]
+files = "Import/export Outwars .DPC, .TPC, .MC, .FF, OBJ, BVH, and glTF 2.0 files"
+
+[build]
+paths_exclude_pattern = [
+    "__pycache__/",
+    "*.pyc",
+    "*.pyo",
+    ".git/",
+    "tests/",
+    "skills/",
+]

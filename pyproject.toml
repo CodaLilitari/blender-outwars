@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blender-outwars"
+version = "0.1.0"
+description = "GPL-3.0 Blender 4.2+ extension, standalone Python/NumPy audits, and companion MCP server for Outwars (1998) / OpenOutwars"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.11"
+authors = [
+    { name = "Andrei Kiralv (Richard Andrei Pemberton)" },
+    { name = "Coda Lilitari" },
+    { name = "Vespera (Antigravity, Google DeepMind)" },
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+accel = ["owformats"]
+imaging = ["Pillow>=10.0"]
+
+[project.scripts]
+blender-outwars-mcp = "blender_outwars.mcp_server:main"
+blender-outwars-audit = "blender_outwars.audits:main"
+
+[tool.setuptools.packages.find]
+include = ["blender_outwars*"]
