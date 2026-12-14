@@ -17,7 +17,7 @@ Follows `motion_read_named` (`0x415CD8`), `motion_channel_sample` (`0x415134`),
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import struct
 from typing import Sequence
@@ -54,6 +54,26 @@ class SkeletonBone:
     parent: int                         # 0 for root bone (bone 1)
     offset: tuple[float, float, float]  # bind-pose displacement in parent's bind frame
     node_id: int = -1
+    bind_rotation: tuple[tuple[float, float, float], ...] = (
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, 1.0),
+    )
+
+    def bind_rotation_matrix(self) -> np.ndarray:
+        return np.array(self.bind_rotation, dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class SkeletonInfo:
+    """Full skeleton extraction including the bone-0 fixer's accumulated world transform."""
+
+    fixer_node_id: int
+    fixer_rotation: np.ndarray          # float64 (3, 3) accumulated world rotation at bone-0 fixer
+    fixer_translation: np.ndarray       # float64 (3,) accumulated world translation at bone-0 fixer
+    fixer_scale: float                  # accumulated scale from root_shift / OP_SCALE above fixer
+    fixer_shift: int                    # active coordinate shift entering fixer's children
+    bones: list[SkeletonBone] = field(default_factory=list)
 
 
 @dataclass
@@ -169,7 +189,6 @@ def write_mc(motion: MotionFile, *, include_extra: bool = False) -> bytes:
     frame_count = int(arr.shape[0])
     packed = np.empty((frame_count, MC_VECTORS, 4), dtype="<i2")
     packed[:, :, :3] = arr
-    # Retail pad word 0xBFF7 signed i16 is -16393
     packed[:, :, 3] = np.int16(MC_PAD_DEFAULT - 0x10000)
     out = struct.pack("<I", frame_count) + packed.tobytes()
     if include_extra and motion.extra_bytes:
@@ -177,25 +196,94 @@ def write_mc(motion: MotionFile, *, include_extra: bool = False) -> bytes:
     return out
 
 
-def extract_skeleton(dpc: DpcFile) -> list[SkeletonBone]:
-    """Extract the marine skeleton hierarchy below the bone-0 Y-up->Z-up fixer node.
+def _has_nonzero_bone_descendant(dpc: DpcFile, start_nid: int) -> bool:
+    seen: set[int] = set()
+    stack = list(dpc.nodes[start_nid].children)
+    while stack:
+        nid = stack.pop()
+        if nid in seen:
+            continue
+        seen.add(nid)
+        n = dpc.nodes[nid]
+        if n.opcode == OP_TRANSFORM and n.bone > 0:
+            return True
+        if n.opcode != OP_MESH:
+            stack.extend(n.children)
+    return False
 
-    Returns `[SkeletonBone(bone, parent, offset, node_id), ...]` in hierarchy order
-    with bone 1 first, matching `tools/mc_tool.py:skeleton`.
+
+def _find_skeleton_fixer(
+    dpc: DpcFile,
+) -> tuple[int, np.ndarray, np.ndarray, float, int] | None:
+    """Locate the `OP_TRANSFORM(bone == 0)` ancestor of the bone hierarchy and its world transform."""
+    ident = np.eye(3, dtype=np.float64)
+    zero = np.zeros(3, dtype=np.float64)
+    stack: list[tuple[int, np.ndarray, np.ndarray, float, int]] = [
+        (rid, ident, zero, 1.0, dpc.root_shift) for rid in reversed(dpc.roots)
+    ]
+    visited: set[int] = set()
+    while stack:
+        nid, rot, move, scale, shift = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        node = dpc.nodes[nid]
+        op = node.opcode
+        kids = list(node.children) if op != OP_MESH else []
+        next_rot = rot
+        next_move = move
+        next_scale = scale
+        next_shift = shift
+
+        if op == OP_LOD and node.lod_bands:
+            nearest = min(node.lod_bands, key=lambda b: (b.near, b.far))
+            kids = [nearest.child_id]
+        elif op == OP_ANIMATION:
+            idx = node.anim_frame
+            kids = kids[idx : idx + 1] if 0 <= idx < len(kids) else []
+        elif op == OP_SWITCH:
+            idx = node.switch_state
+            kids = kids[idx : idx + 1] if 0 <= idx < len(kids) else []
+        elif op == OP_ZONE:
+            kids = kids[1:2]
+        elif op == OP_SCALE:
+            next_scale = scale * (2.0 ** (shift - node.scale_shift))
+            next_shift = node.scale_shift
+        elif op == OP_TRANSLATION:
+            t = np.array(node.translation, dtype=np.float64)
+            next_move = move + scale * (rot @ t)
+        elif op == OP_TRANSFORM:
+            local = node.rotation_matrix()
+            t = np.array(node.translation, dtype=np.float64)
+            next_move = move + scale * (rot @ t)
+            next_rot = rot @ local
+            if node.bone == 0 and _has_nonzero_bone_descendant(dpc, nid):
+                return (nid, next_rot, next_move, next_scale, next_shift)
+            if node.bone > 0:
+                # Skeleton with no bone-0 fixer above it: treat parent world transform as fixer.
+                return (-1, rot, move, scale, shift)
+
+        for cid in reversed(kids):
+            stack.append((cid, next_rot, next_move, next_scale, next_shift))
+    return None
+
+
+def extract_skeleton_info(dpc: DpcFile) -> SkeletonInfo | None:
+    """Extract the marine skeleton AND its bone-0 fixer's accumulated world transform.
+
+    Handles `OP_SCALE` (e.g. `scale_shift=8` -> `0.125` on stock marines) and
+    `OP_TRANSFORM(bone=0)` orientation fixers sitting above `bone1`.
     """
-    fixer = next(
-        (n for n in dpc.nodes.values() if n.opcode == OP_TRANSFORM and n.bone == 0),
-        None,
-    )
-    if fixer is None:
-        return []
+    found = _find_skeleton_fixer(dpc)
+    if found is None:
+        return None
+    fixer_nid, fixer_rot, fixer_trans, fixer_scale, fixer_shift = found
 
     ident = np.eye(3, dtype=np.float64)
     zero = np.zeros(3, dtype=np.float64)
-    # stack: (node_id, rot, move, scale, shift, parent_bone)
-    stack = [
-        (cid, ident, zero, 1.0, dpc.root_shift, 0)
-        for cid in reversed(fixer.children)
+    start_nodes = dpc.nodes[fixer_nid].children if fixer_nid >= 0 else dpc.roots
+    stack: list[tuple[int, np.ndarray, np.ndarray, float, int, int]] = [
+        (cid, ident, zero, 1.0, fixer_shift, 0) for cid in reversed(start_nodes)
     ]
     bones_world: dict[int, tuple[int, np.ndarray, np.ndarray, float, int]] = {}
     order: list[int] = []
@@ -242,18 +330,52 @@ def extract_skeleton(dpc: DpcFile) -> list[SkeletonBone]:
         for cid in reversed(kids):
             stack.append((cid, next_rot, next_move, next_scale, next_shift, next_parent))
 
-    result: list[SkeletonBone] = []
+    if not order:
+        return None
+
+    bones_list: list[SkeletonBone] = []
     for b in order:
-        parent, _rot, move, _scale, nid = bones_world[b]
+        parent, rot, move, _scale, nid = bones_world[b]
         if parent == 0:
             off = tuple(float(v) for v in move)
+            bind_local_rot = rot
         else:
             prot, pmove, pscale = bones_world[parent][1], bones_world[parent][2], bones_world[parent][3]
             delta = (move - pmove) / pscale
-            local_off = prot.T @ delta
+            # Use exact linear solve rather than transpose so 4.12 fixed-point
+            # rounding in `prot` never drifts child bone translations.
+            local_off = np.linalg.solve(prot, delta)
             off = tuple(float(v) for v in local_off)
-        result.append(SkeletonBone(bone=b, parent=parent, offset=off, node_id=nid))
-    return result
+            bind_local_rot = np.linalg.solve(prot, rot)
+        rot_tuple = tuple(tuple(float(v) for v in row) for row in bind_local_rot)
+        bones_list.append(
+            SkeletonBone(
+                bone=b,
+                parent=parent,
+                offset=off,
+                node_id=nid,
+                bind_rotation=rot_tuple,
+            )
+        )
+
+    return SkeletonInfo(
+        fixer_node_id=fixer_nid,
+        fixer_rotation=fixer_rot,
+        fixer_translation=fixer_trans,
+        fixer_scale=fixer_scale,
+        fixer_shift=fixer_shift,
+        bones=bones_list,
+    )
+
+
+def extract_skeleton(dpc: DpcFile) -> list[SkeletonBone]:
+    """Extract the marine skeleton hierarchy below the bone-0 Y-up->Z-up fixer node.
+
+    Returns `[SkeletonBone(bone, parent, offset, node_id, bind_rotation), ...]`
+    in hierarchy order with bone 1 first, matching `tools/mc_tool.py:skeleton`.
+    """
+    info = extract_skeleton_info(dpc)
+    return info.bones if info is not None else []
 
 
 def export_bvh_text(
@@ -313,7 +435,6 @@ def export_bvh_text(
                 unwrapped = raw
             previous[bone] = unwrapped
             ax, ay, az = unwrapped
-            # BVH order Z, X, Y with negated signs matching .prn -> .mc
             cells.extend(f"{-a * 360.0 / 4096.0:.4f}" for a in (az, ax, ay))
         lines.append(" ".join(cells))
     return "\n".join(lines) + "\n"
@@ -334,13 +455,7 @@ def export_bvh(
 
 
 def parse_bvh_to_mc(text: str, *, source_name: str = "<bvh>") -> MotionFile:
-    """Convert a BioVision `.BVH` with `bone<N>` joints back into an Outwars `MotionFile`.
-
-    Supports arbitrary channel orders (`Zrotation`, `Xrotation`, `Yrotation`,
-    `Xposition`, `Yposition`, `Zposition`) and restores the raw pre-offset root Y
-    (`y_raw = round(y_bvh - ROOT_Y_OFFSET)`) so `export_bvh_text` -> `parse_bvh_to_mc`
-    roundtrips cleanly to the 1/4096-turn quantum.
-    """
+    """Convert a BioVision `.BVH` with `bone<N>` joints back into an Outwars `MotionFile`."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines or lines[0].upper() != "HIERARCHY":
         raise ValueError("BVH text must start with HIERARCHY")
@@ -425,7 +540,6 @@ def parse_bvh_to_mc(text: str, *, source_name: str = "<bvh>") -> MotionFile:
                 elif cl == "zrotation":
                     rot[2] = wrap_4096(val)
             if has_pos:
-                # Reverse int(y + ROOT_Y_OFFSET) -> store nearest i16 so load reproduces root_position
                 rx = int(round(pos[0]))
                 ry = int(round(pos[1] - ROOT_Y_OFFSET))
                 if int(ry + ROOT_Y_OFFSET) < int(round(pos[1])):

@@ -5,13 +5,18 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 from blender_outwars.audits import audit_dpc, audit_dpc_file, audit_motion, audit_tpc, audit_tpc_file
 from blender_outwars.core import (
     FfArchive,
+    build_gltf_document,
+    evaluate_instances,
     export_bvh,
     export_gltf,
     extract_skeleton,
@@ -200,6 +205,188 @@ class TestRealGogAssets(unittest.TestCase):
                 )
             finally:
                 self.assertEqual(client.close(), 0)
+
+    def test_scout_ma_glb_bone_alignment_and_animated_pose(self) -> None:
+        u_arc = FfArchive.from_file(GOG_DIR / "units.ff")
+        m_arc = FfArchive.from_file(GOG_DIR / "motion.ff")
+        d_scout = parse_dpc(u_arc.read_entry("scout_ma.dpc"))
+        t_scout = parse_tpc(u_arc.read_entry("scout_ma.tpc"))
+        m_walk = parse_mc(m_arc.read_entry("mwalk1.mc"), source_name="mwalk1.mc")
+
+        gltf, bin_bytes, summary = build_gltf_document(
+            d_scout, tpc=t_scout, motion=m_walk, unit_scale=1.0 / 32.0, source_name="scout_ma.dpc"
+        )
+        self.assertEqual(summary["skeleton_bones"], 15)
+        self.assertEqual(summary["bound_bone_meshes"], 13)
+
+        def q2m(q):
+            x, y, z, w = q
+            return np.array(
+                [
+                    [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                    [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                    [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+                ],
+                dtype=np.float64,
+            )
+
+        def eval_world(overrides=None):
+            overrides = overrides or {}
+            nodes = gltf["nodes"]
+            world = {}
+
+            def dfs(ni, pm):
+                n = nodes[ni]
+                ot, orot = overrides.get(ni, (None, None))
+                t = np.array(ot if ot is not None else n.get("translation", [0, 0, 0]), dtype=np.float64)
+                r = q2m(orot if orot is not None else n.get("rotation", [0, 0, 0, 1]))
+                s = np.array(n.get("scale", [1, 1, 1]), dtype=np.float64)
+                m4 = np.eye(4, dtype=np.float64)
+                m4[:3, :3] = r * s[None, :]
+                m4[:3, 3] = t
+                w = pm @ m4
+                world[ni] = w
+                for c in n.get("children", []):
+                    dfs(c, w)
+
+            for r in gltf["scenes"][0]["nodes"]:
+                dfs(r, np.eye(4))
+            return world
+
+        def read_acc(acc_idx):
+            acc = gltf["accessors"][acc_idx]
+            bv = gltf["bufferViews"][acc["bufferView"]]
+            dims = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[acc["type"]]
+            arr = np.frombuffer(bin_bytes, dtype="<f4", count=acc["count"] * dims, offset=bv["byteOffset"])
+            return arr.reshape((acc["count"], dims)) if dims > 1 else arr
+
+        node_by_name = {n["name"]: i for i, n in enumerate(gltf["nodes"])}
+        fixer_node = gltf["nodes"][node_by_name["OW_SkeletonFixer"]]
+        self.assertAlmostEqual(fixer_node["scale"][0], 0.125, places=6)
+
+        # Bind pose: bone18 joint sits right at bone18's mesh centroid (< 0.5 units, vs 24.96 before fix!)
+        w_bind = eval_world()
+        b18_idx = node_by_name["bone18"]
+        b18_pos_local = read_acc(
+            gltf["meshes"][gltf["nodes"][b18_idx]["mesh"]]["primitives"][0]["attributes"]["POSITION"]
+        )
+        b18_world = (w_bind[b18_idx][:3, :3] @ b18_pos_local.T).T + w_bind[b18_idx][:3, 3]
+        self.assertLess(float(np.linalg.norm(w_bind[b18_idx][:3, 3] - b18_world.mean(axis=0))), 0.5)
+
+        # Animated frame 8 matches evaluate_instances(pose=frame 8) within 4.12 fixed-point quantum (< 2e-3)
+        overrides = {}
+        for ch in gltf["animations"][0]["channels"]:
+            out_arr = read_acc(gltf["animations"][0]["samplers"][ch["sampler"]]["output"])
+            ni = ch["target"]["node"]
+            prev = overrides.get(ni, (None, None))
+            if ch["target"]["path"] == "translation":
+                overrides[ni] = (out_arr[8], prev[1])
+            elif ch["target"]["path"] == "rotation":
+                overrides[ni] = (prev[0], out_arr[8])
+        w_f8 = eval_world(overrides)
+        gltf_f8 = (w_f8[b18_idx][:3, :3] @ b18_pos_local.T).T + w_f8[b18_idx][:3, 3]
+
+        zup_to_yup = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float64)
+        ref_pts = []
+        for inst in evaluate_instances(d_scout, pose=m_walk.pose_at_frame(8)):
+            if inst.bone_ancestors and inst.bone_ancestors[-1] == 18:
+                rot = zup_to_yup @ inst.rotation
+                move = zup_to_yup @ (inst.translation / 32.0)
+                sc = inst.scale / 32.0
+                for _p, corners, _u, _n in inst.mesh.iter_faces_ccw():
+                    for c in corners:
+                        ref_pts.append(sc * (rot @ np.array(c)) + move)
+        self.assertLess(float(np.max(np.linalg.norm(gltf_f8 - np.array(ref_pts), axis=1))), 2e-3)
+
+    def test_ow_dpc_fixup_on_rewritten_dead01_anub01_rag02_mik01(self) -> None:
+        """Simulate `ow_dpc_fixup` (`src/hook/dpc.c`) on rewritten real GOG levels with aux pointers."""
+        for name in ("dead01.dpc", "anub01.dpc", "rag02.dpc", "mik01.dpc"):
+            orig_bytes = (GOG_DIR / "structs" / name).read_bytes()
+            d1 = parse_dpc(orig_bytes)
+            rewritten = write_dpc(d1)
+
+            ver, _ts, fbase, _rs, rptr = struct.unpack_from("<5I", rewritten, 4)
+            self.assertEqual(ver, 0x43)
+
+            def rel(ptr: int, buf: bytes = rewritten, base: int = fbase) -> int:
+                off = (ptr - base) & ~3
+                self.assertTrue(0 <= off < len(buf), f"{name}: OOB pointer {ptr:#x} -> {off:#x}")
+                return off
+
+            roff = rel(rptr)
+            rcnt = struct.unpack_from("<I", rewritten, roff)[0]
+            roots = [rel(p) for p in struct.unpack_from(f"<{rcnt}I", rewritten, roff + 4)]
+            visited: set[int] = set()
+            valid_ops = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15}
+            for root in roots:
+                stack = [root]
+                while stack:
+                    o = stack.pop()
+                    if o in visited:
+                        continue
+                    visited.add(o)
+                    op = rewritten[o]
+                    self.assertIn(op, valid_ops, f"{name}: invalid op {op} at {o:#x}")
+                    if op == 0:
+                        rel(struct.unpack_from("<I", rewritten, o + 4)[0])
+                        rel(struct.unpack_from("<I", rewritten, o + 0xC)[0])
+                    elif op == 1:
+                        for i in range(rewritten[o + 0x14]):
+                            stack.append(rel(struct.unpack_from("<I", rewritten, o + 0x18 + 4 * i)[0]))
+                    elif op == 2:
+                        for i in range(struct.unpack_from("<I", rewritten, o + 0x10)[0]):
+                            rec = rel(struct.unpack_from("<I", rewritten, o + 0x14 + 4 * i)[0])
+                            stack.append(rel(struct.unpack_from("<I", rewritten, rec + 8)[0]))
+                    elif op == 3:
+                        for i in range(rewritten[o + 0xB]):
+                            stack.append(rel(struct.unpack_from("<I", rewritten, o + 0x20 + 4 * i)[0]))
+                        p = struct.unpack_from("<I", rewritten, o + 0x1C)[0]
+                        if p:
+                            self.assertIn(rewritten[rel(p)], valid_ops)
+                    elif op == 4:
+                        for i in range(rewritten[o + 0x12]):
+                            stack.append(rel(struct.unpack_from("<I", rewritten, o + 0x14 + 4 * i)[0]))
+                    elif op == 5:
+                        for i in range(rewritten[o + 0x36]):
+                            stack.append(rel(struct.unpack_from("<I", rewritten, o + 0x38 + 4 * i)[0]))
+                    elif op in (7, 8):
+                        p = struct.unpack_from("<I", rewritten, o + 0xC)[0]
+                        if p:
+                            self.assertIn(rewritten[rel(p)], valid_ops)
+                    elif op == 9:
+                        for i in range(rewritten[o + 6]):
+                            stack.append(rel(struct.unpack_from("<I", rewritten, o + 0x10 + 4 * i)[0]))
+                        p = struct.unpack_from("<I", rewritten, o + 0xC)[0]
+                        if p:
+                            self.assertIn(rewritten[rel(p)], valid_ops)
+                    elif op == 11:
+                        stack.append(rel(struct.unpack_from("<I", rewritten, o + 8)[0]))
+                        stack.append(rel(struct.unpack_from("<I", rewritten, o + 0xC)[0]))
+                        for i in range(rewritten[o + 6]):
+                            rel(struct.unpack_from("<I", rewritten, o + 0x10 + 4 * i)[0])
+                    elif op == 12:
+                        for i in range(struct.unpack_from("<H", rewritten, o + 6)[0]):
+                            stack.append(rel(struct.unpack_from("<I", rewritten, o + 8 + 4 * i)[0]))
+                    elif op == 13:
+                        p = struct.unpack_from("<I", rewritten, o + 8)[0]
+                        if p:
+                            self.assertIn(rewritten[rel(p)], valid_ops)
+                    elif op == 15:
+                        rel(struct.unpack_from("<I", rewritten, o + 4)[0])
+                        for i in range(rewritten[o + 0xA]):
+                            stack.append(rel(struct.unpack_from("<I", rewritten, o + 0xC + 4 * i)[0]))
+
+            self.assertEqual(len(visited), len(d1.nodes), f"{name}: fixup visited count mismatch")
+            d2 = parse_dpc(rewritten)
+            for nid in d1.nodes:
+                n1, n2 = d1.nodes[nid], d2.nodes[nid]
+                self.assertEqual(n1.opcode, n2.opcode)
+                self.assertEqual(n1.aux_node_id, n2.aux_node_id)
+                if n1.opcode == 13:
+                    self.assertEqual(len(n2.raw_payload), 0x7C)
+                elif n1.opcode == 8:
+                    self.assertEqual(len(n2.raw_payload), len(n1.raw_payload))
+                    self.assertIn(len(n2.raw_payload), (0x40, 0x70))
 
 
 if __name__ == "__main__":

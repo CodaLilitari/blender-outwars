@@ -4,18 +4,19 @@
 Converts evaluated `.DPC` models (+ paired `.TPC` textures and optional `.MC`
 animations) into self-contained glTF 2.0 assets:
 - Converts Outwars right-handed +Z-up coordinates into glTF 2.0 +Y-up:
-  `(x, y, z)_outwars -> (x, z, -y)_gltf` (proper rotation det=+1, preserving CCW winding!).
-- Scales coordinates by `unit_scale` (default `1/32` or `0.001` configurable;
-  defaults to `1.0 / 32.0` so Outwars root-shift-5 units map cleanly to meters/mission units).
+  `(x, y, z)_outwars -> (x, z, -y)_gltf` (proper rotation det=+1, preserving CCW winding).
 - Embeds paired `.TPC` textures as PNG images inside the binary buffer (`bufferView`
   with `mimeType: "image/png"`) with proper `ALPHA_MODE` (`MASK` for `0x10` see-through,
   `BLEND` for semi-transparent polygons, `OPAQUE` otherwise) and `NEAREST` vs `LINEAR`
   samplers matching `0x80` (`FLAG_NO_FILTER`) and `REPEAT` vs `CLAMP_TO_EDGE` matching
-  the polygon repeat bit (`+0x00` bit 7)!
-- Supports both single-file binary `.glb` (`glTF` magic `0x46546C67`, version 2) and
-  JSON `.gltf` (with base64 embedded data URI or external `.bin`).
-- When a `MotionFile` + marine skeleton is supplied, exports hierarchical bone nodes
-  and a glTF `animations[0]` clip with translation & quaternion rotation channels!
+  the polygon repeat bit (`+0x00` bit 7).
+- When a `MotionFile` + marine skeleton is supplied, emits an `OW_SkeletonFixer` root
+  carrying the exact accumulated `(_ZUP_TO_YUP @ fixer_rot, fixer_trans * unit_scale,
+  fixer_scale)` transform, emits `bone1..bone18` beneath it with their bind transforms,
+  AND rigidly attaches each bone's mesh directly to its owning bone node in bone-local
+  coordinates so `animations[0]` drives the entire marine mesh in exact engine alignment!
+- Omits `"buffers"`, `"bufferViews"`, and `"accessors"` when the binary payload is empty
+  so empty models remain 100% compliant with glTF 2.0 (`byteLength` minimum 1).
 """
 from __future__ import annotations
 
@@ -31,12 +32,11 @@ import numpy as np
 
 from .dpc import (
     DpcFile,
-    OP_MESH,
-    OP_TRANSFORM,
+    EvaluatedInstance,
     angles_to_rotation_matrix,
     evaluate_instances,
 )
-from .motion import DEFAULT_FRAME_TIME, MotionFile, extract_skeleton
+from .motion import DEFAULT_FRAME_TIME, MotionFile, extract_skeleton_info
 from .tpc import TpcFile
 
 GLTF_MAGIC = 0x46546C67
@@ -166,14 +166,13 @@ def build_gltf_document(
         accessors.append(acc)
         return idx
 
-    # Sampler cache: (nearest, repeats) -> sampler index
     sampler_map: dict[tuple[bool, bool], int] = {}
 
     def get_sampler(nearest: bool, repeats: bool) -> int:
         key = (nearest, repeats)
         if key not in sampler_map:
-            wrap = 10497 if repeats else 33071  # REPEAT vs CLAMP_TO_EDGE
-            filt = 9728 if nearest else 9729    # NEAREST vs LINEAR
+            wrap = 10497 if repeats else 33071
+            filt = 9728 if nearest else 9729
             sampler_map[key] = len(samplers_gltf)
             samplers_gltf.append(
                 {"magFilter": filt, "minFilter": filt, "wrapS": wrap, "wrapT": wrap}
@@ -243,118 +242,182 @@ def build_gltf_document(
         materials.append(mat)
         return mat_map[key]
 
-    # Collect geometry grouped by material into primitives (fast, clean, minimal draw calls).
-    prim_buckets: dict[int, dict[str, list[Any]]] = {}
-    instances_list = evaluate_instances(dpc, inside=inside, pose=pose)
+    skel_info = extract_skeleton_info(dpc) if motion is not None else None
+    has_rigged_anim = bool(
+        motion is not None
+        and skel_info is not None
+        and skel_info.bones
+        and motion.frame_count > 0
+    )
+    skel_bone_set = {sb.bone for sb in skel_info.bones} if (has_rigged_anim and skel_info) else set()
+
+    # For rigged animation export, keep bind-pose local geometry under each bone node so
+    # glTF `animations[0]` drives the mesh; otherwise bake `pose` (if any) into world space.
+    instances_list = evaluate_instances(dpc, inside=inside, pose=None if has_rigged_anim else pose)
+
     total_triangles = 0
     total_vertices = 0
+    total_primitives = 0
 
-    for inst in instances_list:
-        rot = _ZUP_TO_YUP @ inst.rotation
-        move = _ZUP_TO_YUP @ (inst.translation * unit_scale)
-        scale = inst.scale * unit_scale
+    def build_primitives_for_instances(
+        insts: list[EvaluatedInstance], *, bone_local: bool
+    ) -> list[dict[str, Any]]:
+        nonlocal total_triangles, total_vertices, total_primitives
+        prim_buckets: dict[int, dict[str, Any]] = {}
 
-        for poly, corners, uvs, normals in inst.mesh.iter_faces_ccw():
-            textured = (
-                tpc is not None
-                and poly.texture is not None
-                and 0 <= poly.texture < len(tpc.textures)
-                and uvs is not None
-            )
-            mat_idx = get_material(poly, textured)
-            bucket = prim_buckets.setdefault(
-                mat_idx, {"pos": [], "norm": [], "uv": [], "idx": [], "has_uv": textured}
-            )
-            if textured:
-                bucket["has_uv"] = True
-
-            base = len(bucket["pos"])
-            if normals is None:
-                n_vec = tuple(c / 4096.0 for c in poly.normal)
-                face_normals = [n_vec] * len(corners)
+        for inst in insts:
+            if bone_local:
+                rot = inst.bone_local_rotation
+                move = inst.bone_local_translation * unit_scale
+                scale = inst.bone_local_scale * unit_scale
             else:
-                face_normals = list(normals)
+                rot = _ZUP_TO_YUP @ inst.rotation
+                move = _ZUP_TO_YUP @ (inst.translation * unit_scale)
+                scale = inst.scale * unit_scale
 
-            tex_w = tpc.textures[poly.texture].width if (textured and tpc is not None and poly.texture is not None) else 1
-            tex_h = tpc.textures[poly.texture].height if (textured and tpc is not None and poly.texture is not None) else 1
+            for poly, corners, uvs, normals in inst.mesh.iter_faces_ccw():
+                textured = (
+                    tpc is not None
+                    and poly.texture is not None
+                    and 0 <= poly.texture < len(tpc.textures)
+                    and uvs is not None
+                )
+                mat_idx = get_material(poly, textured)
+                bucket = prim_buckets.setdefault(
+                    mat_idx, {"pos": [], "norm": [], "uv": [], "idx": [], "has_uv": textured}
+                )
+                if textured:
+                    bucket["has_uv"] = True
 
-            for ci, corner in enumerate(corners):
-                v = scale * (rot @ np.array(corner, dtype=np.float64)) + move
-                n = rot @ np.array(face_normals[ci], dtype=np.float64)
-                n_mag = float(np.linalg.norm(n))
-                if n_mag > 1e-8:
-                    n = n / n_mag
+                base = len(bucket["pos"])
+                if normals is None:
+                    n_vec = tuple(c / 4096.0 for c in poly.normal)
+                    face_normals = [n_vec] * len(corners)
                 else:
-                    n = np.array([0.0, 1.0, 0.0])
-                bucket["pos"].append((float(v[0]), float(v[1]), float(v[2])))
-                bucket["norm"].append((float(n[0]), float(n[1]), float(n[2])))
-                if textured and uvs is not None:
-                    u, tv = uvs[ci]
-                    # glTF UV origin is top-left (v downward), matching Outwars texel rows!
-                    bucket["uv"].append(((u + 0.5) / tex_w, (tv + 0.5) / tex_h))
-                else:
-                    bucket["uv"].append((0.0, 0.0))
+                    face_normals = list(normals)
 
-            if len(corners) == 3:
-                bucket["idx"].extend((base, base + 1, base + 2))
-                total_triangles += 1
-            elif len(corners) == 4:
-                bucket["idx"].extend((base, base + 1, base + 2, base, base + 2, base + 3))
-                total_triangles += 2
-            total_vertices += len(corners)
+                tex_w = (
+                    tpc.textures[poly.texture].width
+                    if (textured and tpc is not None and poly.texture is not None)
+                    else 1
+                )
+                tex_h = (
+                    tpc.textures[poly.texture].height
+                    if (textured and tpc is not None and poly.texture is not None)
+                    else 1
+                )
 
-    primitives: list[dict[str, Any]] = []
-    for mat_idx in sorted(prim_buckets.keys()):
-        bucket = prim_buckets[mat_idx]
-        if not bucket["idx"]:
-            continue
-        pos_arr = np.array(bucket["pos"], dtype="<f4")
-        norm_arr = np.array(bucket["norm"], dtype="<f4")
-        pos_acc = append_accessor(pos_arr, 5126, "VEC3", target=34962, with_minmax=True)
-        norm_acc = append_accessor(norm_arr, 5126, "VEC3", target=34962)
-        attrs: dict[str, int] = {"POSITION": pos_acc, "NORMAL": norm_acc}
-        if bucket["has_uv"]:
-            uv_arr = np.array(bucket["uv"], dtype="<f4")
-            attrs["TEXCOORD_0"] = append_accessor(uv_arr, 5126, "VEC2", target=34962)
-        idx_arr = np.array(bucket["idx"], dtype="<u4")
-        idx_acc = append_accessor(idx_arr, 5125, "SCALAR", target=34963)
-        primitives.append({"attributes": attrs, "indices": idx_acc, "material": mat_idx, "mode": 4})
+                for ci, corner in enumerate(corners):
+                    v = scale * (rot @ np.array(corner, dtype=np.float64)) + move
+                    n = rot @ np.array(face_normals[ci], dtype=np.float64)
+                    n_mag = float(np.linalg.norm(n))
+                    n = n / n_mag if n_mag > 1e-8 else np.array([0.0, 1.0, 0.0])
+                    bucket["pos"].append((float(v[0]), float(v[1]), float(v[2])))
+                    bucket["norm"].append((float(n[0]), float(n[1]), float(n[2])))
+                    if textured and uvs is not None:
+                        u, tv = uvs[ci]
+                        bucket["uv"].append(((u + 0.5) / tex_w, (tv + 0.5) / tex_h))
+                    else:
+                        bucket["uv"].append((0.0, 0.0))
+
+                if len(corners) == 3:
+                    bucket["idx"].extend((base, base + 1, base + 2))
+                    total_triangles += 1
+                elif len(corners) == 4:
+                    bucket["idx"].extend((base, base + 1, base + 2, base, base + 2, base + 3))
+                    total_triangles += 2
+                total_vertices += len(corners)
+
+        primitives: list[dict[str, Any]] = []
+        for mat_idx in sorted(prim_buckets.keys()):
+            bucket = prim_buckets[mat_idx]
+            if not bucket["idx"]:
+                continue
+            pos_arr = np.array(bucket["pos"], dtype="<f4")
+            norm_arr = np.array(bucket["norm"], dtype="<f4")
+            pos_acc = append_accessor(pos_arr, 5126, "VEC3", target=34962, with_minmax=True)
+            norm_acc = append_accessor(norm_arr, 5126, "VEC3", target=34962)
+            attrs: dict[str, int] = {"POSITION": pos_acc, "NORMAL": norm_acc}
+            if bucket["has_uv"]:
+                uv_arr = np.array(bucket["uv"], dtype="<f4")
+                attrs["TEXCOORD_0"] = append_accessor(uv_arr, 5126, "VEC2", target=34962)
+            idx_arr = np.array(bucket["idx"], dtype="<u4")
+            idx_acc = append_accessor(idx_arr, 5125, "SCALAR", target=34963)
+            primitives.append({"attributes": attrs, "indices": idx_acc, "material": mat_idx, "mode": 4})
+        total_primitives += len(primitives)
+        return primitives
 
     nodes: list[dict[str, Any]] = []
     meshes_gltf: list[dict[str, Any]] = []
     scene_roots: list[int] = []
-
-    if primitives:
-        meshes_gltf.append({"name": Path(source_name).stem, "primitives": primitives})
-        nodes.append({"name": Path(source_name).stem, "mesh": 0})
-        scene_roots.append(0)
-    else:
-        nodes.append({"name": Path(source_name).stem})
-        scene_roots.append(0)
-
     animations_gltf: list[dict[str, Any]] = []
-    skeleton_bones = extract_skeleton(dpc) if motion is not None else []
-    if motion is not None and skeleton_bones and motion.frame_count > 0:
+    bound_bone_meshes = 0
+
+    if has_rigged_anim and skel_info is not None and motion is not None:
+        static_insts: list[EvaluatedInstance] = []
+        per_bone_insts: dict[int, list[EvaluatedInstance]] = {}
+        for inst in instances_list:
+            owner_bone = inst.bone_ancestors[-1] if inst.bone_ancestors else None
+            if owner_bone is not None and owner_bone in skel_bone_set:
+                per_bone_insts.setdefault(owner_bone, []).append(inst)
+            else:
+                static_insts.append(inst)
+
+        # Static non-bone attachments (if any, e.g. glider wing/backpack switches outside fixer)
+        if static_insts:
+            static_prims = build_primitives_for_instances(static_insts, bone_local=False)
+            if static_prims:
+                m_idx = len(meshes_gltf)
+                meshes_gltf.append({"name": f"{Path(source_name).stem}_static", "primitives": static_prims})
+                n_idx = len(nodes)
+                nodes.append({"name": f"{Path(source_name).stem}_static", "mesh": m_idx})
+                scene_roots.append(n_idx)
+
+        # Skeleton fixer root carrying exact accumulated world rot/trans/scale into glTF +Y-up space.
+        fixer_rot_gltf = _ZUP_TO_YUP @ skel_info.fixer_rotation
+        fixer_trans_gltf = _ZUP_TO_YUP @ (skel_info.fixer_translation * unit_scale)
+        fixer_scale = float(skel_info.fixer_scale)
+        fixer_node_idx = len(nodes)
+        fixer_node: dict[str, Any] = {
+            "name": "OW_SkeletonFixer",
+            "translation": [float(v) for v in fixer_trans_gltf],
+            "rotation": list(_mat3_to_quat_xyzw(fixer_rot_gltf)),
+            "scale": [fixer_scale, fixer_scale, fixer_scale],
+        }
+        nodes.append(fixer_node)
+        scene_roots.append(fixer_node_idx)
+
         bone_node_idx: dict[int, int] = {}
         by_parent: dict[int, list[Any]] = {}
-        for sb in skeleton_bones:
+        for sb in skel_info.bones:
             by_parent.setdefault(sb.parent, []).append(sb)
-            bone_node_idx[sb.bone] = len(nodes)
-            nodes.append(
-                {
-                    "name": f"bone{sb.bone}",
-                    "translation": [
-                        float(sb.offset[0] * unit_scale),
-                        float(sb.offset[1] * unit_scale),
-                        float(sb.offset[2] * unit_scale),
-                    ],
-                }
-            )
-        for sb in skeleton_bones:
+            b_idx = len(nodes)
+            bone_node_idx[sb.bone] = b_idx
+            b_node: dict[str, Any] = {
+                "name": f"bone{sb.bone}",
+                "translation": [
+                    float(sb.offset[0] * unit_scale),
+                    float(sb.offset[1] * unit_scale),
+                    float(sb.offset[2] * unit_scale),
+                ],
+                "rotation": list(_mat3_to_quat_xyzw(sb.bind_rotation_matrix())),
+            }
+            bone_insts = per_bone_insts.get(sb.bone)
+            if bone_insts:
+                bone_prims = build_primitives_for_instances(bone_insts, bone_local=True)
+                if bone_prims:
+                    m_idx = len(meshes_gltf)
+                    meshes_gltf.append({"name": f"bone{sb.bone}_mesh", "primitives": bone_prims})
+                    b_node["mesh"] = m_idx
+                    bound_bone_meshes += 1
+            nodes.append(b_node)
+
+        root_bone_id = skel_info.bones[0].bone
+        fixer_node["children"] = [bone_node_idx[root_bone_id]]
+        for sb in skel_info.bones:
             kids = [bone_node_idx[c.bone] for c in by_parent.get(sb.bone, [])]
             if kids:
                 nodes[bone_node_idx[sb.bone]]["children"] = kids
-        scene_roots.append(bone_node_idx[skeleton_bones[0].bone])
 
         times = np.arange(motion.frame_count, dtype="<f4") * np.float32(frame_time)
         time_acc = append_accessor(times, 5126, "SCALAR", with_minmax=True)
@@ -362,8 +425,6 @@ def build_gltf_document(
         anim_channels: list[dict[str, Any]] = []
         anim_samplers: list[dict[str, Any]] = []
 
-        # Root translation channel on bone 1
-        root_bone = skeleton_bones[0].bone
         root_trans = np.array(
             [
                 [c * unit_scale for c in motion.root_position(f)]
@@ -377,12 +438,11 @@ def build_gltf_document(
         anim_channels.append(
             {
                 "sampler": t_sampler,
-                "target": {"node": bone_node_idx[root_bone], "path": "translation"},
+                "target": {"node": bone_node_idx[root_bone_id], "path": "translation"},
             }
         )
 
-        # Per-bone quaternion rotations
-        for sb in skeleton_bones:
+        for sb in skel_info.bones:
             quats = np.empty((motion.frame_count, 4), dtype="<f4")
             for f in range(motion.frame_count):
                 ax, ay, az = (float(v) for v in motion.frames[f, sb.bone])
@@ -408,6 +468,15 @@ def build_gltf_document(
                 "samplers": anim_samplers,
             }
         )
+    else:
+        primitives = build_primitives_for_instances(instances_list, bone_local=False)
+        if primitives:
+            meshes_gltf.append({"name": Path(source_name).stem, "primitives": primitives})
+            nodes.append({"name": Path(source_name).stem, "mesh": 0})
+            scene_roots.append(0)
+        else:
+            nodes.append({"name": Path(source_name).stem})
+            scene_roots.append(0)
 
     pad = (-len(bin_buf)) & 3
     if pad:
@@ -427,10 +496,12 @@ def build_gltf_document(
         "scene": 0,
         "scenes": [{"name": "OutwarsScene", "nodes": scene_roots}],
         "nodes": nodes,
-        "buffers": [{"byteLength": len(bin_buf)}],
-        "bufferViews": buffer_views,
-        "accessors": accessors,
     }
+    # glTF 2.0 requires buffer.byteLength >= 1; omit buffer/view/accessor arrays when empty.
+    if len(bin_buf) > 0:
+        gltf["buffers"] = [{"byteLength": len(bin_buf)}]
+        gltf["bufferViews"] = buffer_views
+        gltf["accessors"] = accessors
     if meshes_gltf:
         gltf["meshes"] = meshes_gltf
     if materials:
@@ -446,13 +517,14 @@ def build_gltf_document(
 
     summary = {
         "mesh_instances": len(instances_list),
-        "primitives": len(primitives),
+        "primitives": total_primitives,
         "vertices": total_vertices,
         "triangles": total_triangles,
         "materials": len(materials),
         "textures": len(images_gltf),
         "animations": len(animations_gltf),
-        "skeleton_bones": len(skeleton_bones),
+        "skeleton_bones": len(skel_info.bones) if (has_rigged_anim and skel_info) else 0,
+        "bound_bone_meshes": bound_bone_meshes,
         "binary_bytes": len(bin_buf),
     }
     return gltf, bytes(bin_buf), summary
@@ -504,7 +576,7 @@ def export_gltf(
         out.write_bytes(b"".join(parts))
         fmt = "glb"
     else:
-        if bin_bytes:
+        if bin_bytes and "buffers" in gltf:
             gltf["buffers"][0]["uri"] = (
                 "data:application/octet-stream;base64,"
                 + base64.b64encode(bin_bytes).decode("ascii")

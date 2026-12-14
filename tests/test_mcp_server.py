@@ -61,15 +61,16 @@ class _McpStdioClient:
         msg: dict = {"jsonrpc": "2.0", "id": self._req_id, "method": method}
         if params is not None:
             msg["params"] = params
-        raw = json.dumps(msg)
-        self.proc.stdin.write(f"Content-Length: {len(raw.encode('utf-8'))}\r\n\r\n{raw}")
-        self.proc.stdin.flush()
-        hdr = self.proc.stdout.readline()
+        raw_bytes = json.dumps(msg, ensure_ascii=False).encode("utf-8")
+        frame = f"Content-Length: {len(raw_bytes)}\r\n\r\n".encode("ascii") + raw_bytes
+        self.proc.stdin.buffer.write(frame)
+        self.proc.stdin.buffer.flush()
+        hdr = self.proc.stdout.buffer.readline().decode("ascii")
         if not hdr.lower().startswith("content-length:"):
             raise RuntimeError(f"Expected Content-Length header, got {hdr!r}")
         length = int(hdr.split(":", 1)[1].strip())
-        _blank = self.proc.stdout.readline()
-        body = self.proc.stdout.read(length)
+        _blank = self.proc.stdout.buffer.readline()
+        body = self.proc.stdout.buffer.read(length).decode("utf-8")
         return json.loads(body)
 
     def close(self) -> int:
@@ -280,9 +281,18 @@ class TestMcpServerEndToEnd(unittest.TestCase):
                     self.assertTrue(bad["result"]["isError"], f"Sandbox must reject {bad_path!r}")
                     self.assertEqual(bad["result"]["structuredContent"]["status"], "sandbox_rejected")
 
-                # 11. Content-Length framed request also works cleanly
+                # 11. Content-Length framed request with multi-byte UTF-8 payload (byte-exact, no hang!)
                 cl_ping = client.send_content_length("ping")
                 self.assertEqual(cl_ping["result"], {})
+
+                cl_utf8 = client.send_content_length(
+                    "initialize",
+                    {
+                        "protocolVersion": "2024-11-05",
+                        "clientInfo": {"name": "Outwars — café 日本語 🚀", "version": "1.0"},
+                    },
+                )
+                self.assertEqual(cl_utf8["result"]["serverInfo"]["name"], "blender-outwars-mcp")
             finally:
                 rc = client.close()
                 self.assertEqual(rc, 0)

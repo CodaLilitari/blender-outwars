@@ -32,6 +32,7 @@ from blender_outwars.core import (
     OP_ANIMATION,
     OP_GROUP,
     OP_HEIGHTFIELD,
+    OP_LEAF8,
     OP_LOD,
     OP_MESH,
     OP_SCALE,
@@ -45,6 +46,7 @@ from blender_outwars.core import (
     TpcFile,
     TpcTexture,
     angles_to_rotation_matrix,
+    build_gltf_document,
     build_simple_mesh_dpc,
     compute_bounding_sphere,
     encode_rgba_to_tpc_texture,
@@ -54,6 +56,7 @@ from blender_outwars.core import (
     export_gltf,
     export_obj,
     extract_skeleton,
+    extract_skeleton_info,
     pack_ff,
     parse_bvh_to_mc,
     parse_dpc,
@@ -322,6 +325,107 @@ class TestCoreFormats(unittest.TestCase):
             bvh_path = tdp / "unit.bvh"
             export_bvh(motion, extract_skeleton(dpc), bvh_path)
             self.assertIn("Frames: 5", bvh_path.read_text(encoding="ascii"))
+
+    def test_gltf_empty_dpc_omits_zero_length_buffer(self) -> None:
+        empty_dpc = DpcFile(roots=[0], nodes={0: DpcNode(node_id=0, opcode=OP_GROUP, special_id=1)})
+        gltf, bin_bytes, summary = build_gltf_document(empty_dpc)
+        self.assertEqual(bin_bytes, b"")
+        self.assertEqual(summary["binary_bytes"], 0)
+        self.assertNotIn("buffers", gltf)
+        self.assertNotIn("bufferViews", gltf)
+        self.assertNotIn("accessors", gltf)
+
+    def test_dpc_preserves_aux_ptrs_full_leaf8_volume_and_polygon_extras(self) -> None:
+        verts = np.array([[0, 0, 0], [32, 0, 0], [32, 32, 0], [0, 32, 0]], dtype="<i2")
+        norms = np.array([[0, 0, 4096]] * 4, dtype="<i2")
+        p_rep = DpcPolygon(
+            poly_type=POLY_QUAD,
+            slots=(0, 3, 2, 1),
+            normal=(0, 0, 4096),
+            command=0x20 | CMD_QUAD | CMD_TEXTURED,
+            colour=0xD2D2D2,
+            fog=4,
+            sort_bias=2,
+            packed14_extra=0x4000,
+            uvs=[(0, 0), (0, 64), (64, 64), (64, 0)],
+            texture=0,
+            repeats=True,
+            repeat_window=0xE2000210,
+        )
+        p_smooth_untex = DpcPolygon(
+            poly_type=POLY_TRIANGLE,
+            slots=(0, 2, 1, 0),
+            normal=(0, 0, 4096),
+            command=0x20 | CMD_SMOOTH,
+            colour=0x808080,
+            lighting=3,
+            packed14_extra=0x2000,
+            corner_normals=(0, 1, 2),
+        )
+        mesh = DpcMesh(
+            vertices=verts,
+            polygons=[p_rep, p_smooth_untex],
+            normals=norms,
+            sphere=(16, 16, 0, 32),
+            header_extra=0xCAFEBABE,
+        )
+        leaf8_hi = bytes([OP_LEAF8, 0, 0, 0, 6]) + bytes(range(1, 0x70 - 4))
+        vol_7c = bytes([OP_VOLUME, 0, 0x4F, 0x16]) + bytes((i & 0xFF) for i in range(0x7C - 4))
+        anim_hdr = bytes((i + 1) & 0xFF for i in range(28))
+        nodes = {
+            0: DpcNode(node_id=0, opcode=OP_GROUP, special_id=1, children=[1, 2, 3, 4], sphere=(0, 0, 0, 64)),
+            1: DpcNode(node_id=1, opcode=OP_ANIMATION, anim_type=2, anim_frame=0, anim_raw_header=anim_hdr, aux_node_id=5, children=[5]),
+            2: DpcNode(node_id=2, opcode=OP_SWITCH, special_id=4901, switch_instance=1, switch_extra=0x11223344, aux_node_id=5, children=[5]),
+            3: DpcNode(node_id=3, opcode=OP_LEAF8, raw_payload=leaf8_hi),
+            4: DpcNode(node_id=4, opcode=OP_VOLUME, special_id=5711, raw_payload=vol_7c, aux_node_id=5),
+            5: DpcNode(node_id=5, opcode=OP_MESH, mesh=mesh),
+        }
+        dpc = DpcFile(roots=[0], nodes=nodes, root_shift=5, timestamp=888000000)
+        blob = write_dpc(dpc)
+        dpc2 = parse_dpc(blob)
+
+        self.assertEqual(dpc2.nodes[1].aux_node_id, 5)
+        self.assertEqual(dpc2.nodes[2].aux_node_id, 5)
+        self.assertEqual(dpc2.nodes[2].switch_extra, 0x11223344)
+        self.assertEqual(dpc2.nodes[4].aux_node_id, 5)
+        self.assertEqual(len(dpc2.nodes[3].raw_payload), 0x70)
+        self.assertEqual(len(dpc2.nodes[4].raw_payload), 0x7C)
+        m2 = dpc2.nodes[5].mesh
+        assert m2 is not None
+        self.assertEqual(m2.header_extra, 0xCAFEBABE)
+        self.assertEqual(m2.polygons[0].repeat_window, 0xE2000210)
+        self.assertEqual(m2.polygons[0].packed14_extra, 0x4000)
+        self.assertEqual(m2.polygons[1].packed14_extra, 0x2000)
+        # Verify untextured smooth polygon b12 upper 2 bits == 2 (0x80)
+        from blender_outwars.core.dpc import _encode_polygon
+
+        enc_untex_smooth = _encode_polygon(p_smooth_untex)
+        self.assertEqual(enc_untex_smooth[0x12] >> 6, 2)
+
+    def test_extract_skeleton_skips_unrelated_bone0_and_captures_scale(self) -> None:
+        # Place an unrelated bone-0 transform BEFORE the scaled skeleton fixer!
+        base_dpc = make_synthetic_rigged_dpc()
+        ident_cols = rotation_matrix_to_fixed_columns(np.eye(3))
+        nodes = dict(base_dpc.nodes)
+        # Re-parent original root's child (nid 1) under OP_SCALE(shift=8) -> scale 0.125
+        nodes[10] = DpcNode(node_id=10, opcode=OP_TRANSFORM, bone=0, rotation_fixed=ident_cols, children=[])
+        nodes[11] = DpcNode(node_id=11, opcode=OP_SCALE, scale_shift=8, children=[1])
+        nodes[0] = DpcNode(node_id=0, opcode=OP_GROUP, special_id=100, children=[10, 11])
+        scaled_dpc = DpcFile(roots=[0], nodes=nodes, root_shift=5)
+
+        info = extract_skeleton_info(scaled_dpc)
+        assert info is not None
+        self.assertEqual(info.fixer_node_id, 1)
+        self.assertAlmostEqual(info.fixer_scale, 0.125, places=6)
+        self.assertEqual([b.bone for b in info.bones], [1, 2])
+
+        # Verify glTF binds rigid meshes directly onto bone1 and bone2 with OW_SkeletonFixer scale 0.125
+        gltf, _buf, summary = build_gltf_document(
+            scaled_dpc, tpc=make_synthetic_tpc(), motion=make_synthetic_motion(4)
+        )
+        self.assertEqual(summary["bound_bone_meshes"], 2)
+        fixer_node = next(n for n in gltf["nodes"] if n["name"] == "OW_SkeletonFixer")
+        self.assertAlmostEqual(fixer_node["scale"][0], 0.125, places=6)
 
 
 if __name__ == "__main__":

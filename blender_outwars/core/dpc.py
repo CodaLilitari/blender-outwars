@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Outwars `.DPC` model, unit, structure, and level reader, writer, and OBJ exporter.
 
-Follows `builder:0x409E30`, `dpc_fixup` (`0x4DD470`), `render_hierarchy` (`0x4DDB1C`),
-`render_mesh` (`0x4D4EA4`), and `heightfield_point_test` (`0x50EE30`).
+Follows `builder:0x409E30`, `dpc_fixup` (`0x4DD470` / `src/hook/dpc.c`),
+`render_hierarchy` (`0x4DDB1C`), `render_mesh` (`0x4D4EA4`), and
+`heightfield_point_test` (`0x50EE30`).
 +Z is up in Outwars world space; marine bone skeletons sit below a bone-0 fixer node
 that converts Y-up BioVision skeleton space into Outwars Z-up space.
 """
@@ -86,6 +87,15 @@ _LAYOUT: dict[int, tuple[int | None, int | None, int | None, str] | None] = {
     15: (0x0A, 1, 0x0C, "children"),
 }
 
+# Relocated auxiliary pointer field offset per opcode, matching `ow_dpc_fixup` (`src/hook/dpc.c`).
+_AUX_PTR_OFFSET: dict[int, int] = {
+    OP_ANIMATION: 0x1C,
+    OP_LEAF7: 0x0C,
+    OP_LEAF8: 0x0C,
+    OP_SWITCH: 0x0C,
+    OP_VOLUME: 0x08,
+}
+
 _HIDDEN_FLAG_OFFSET = {
     OP_GROUP: 0x15,
     OP_TRANSLATION: 0x13,
@@ -108,10 +118,12 @@ class DpcPolygon:
     lighting: int = 0                        # +0x12 bits 3..5 (<2 face normal, >=2 corner normals)
     fog: int = 0                             # +0x14 bits 1..6 (63 = no fog)
     sort_bias: int = 0                       # +0x14 bits 7..12 signed (-32..31)
+    packed14_extra: int = 0                  # +0x14 unread bits (bit 0 and bits 13..15) preserved verbatim
     uvs: list[tuple[int, int]] = field(default_factory=list)
     texture: int | None = None               # 9-bit .tpc texture index
     blend: int = 0                           # 0=half-and-half, 1=additive
     repeats: bool = False                    # +0x00 bit 7 (repeating texture window)
+    repeat_window: int = 0xE2000000          # PlayStation 0xE2... texture-window word when repeats=True
     corner_normals: tuple[int, ...] | None = None  # indices into mesh.normals
 
     @property
@@ -149,7 +161,8 @@ class DpcMesh:
     raw_offset: int = 0
     vertex_base_offset: int = 0
     normal_base_offset: int | None = None
-    header_flags: int = 0x10000
+    header_flags: int = 0x10000              # +0x14 u32
+    header_extra: int = 0                    # +0x18 u32 (non-zero on ~7.8k GOG meshes)
 
     def used_vertex_indices(self) -> set[int]:
         used: set[int] = set()
@@ -249,8 +262,9 @@ class DpcNode:
     sphere: tuple[int, int, int, int] = (0, 0, 0, 0)         # opcode 1
     lod_center: tuple[int, int, int] = (0, 0, 0)             # opcode 2
     lod_bands: list[DpcLodBand] = field(default_factory=list)
-    anim_type: int = 0                                        # opcode 3
-    anim_frame: int = 0                                       # opcode 3
+    anim_type: int = 0                                        # opcode 3 (+0x0A)
+    anim_frame: int = 0                                       # opcode 3 (+0x0C)
+    anim_raw_header: bytes = b""                              # opcode 3 (+0x04..+0x1F, 28 bytes)
     translation: tuple[int, int, int] = (0, 0, 0)            # opcodes 4, 5
     rotation_fixed: tuple[int, ...] = (                       # opcode 5: 9 x i32 (4.12, col-major)
         4096, 0, 0,
@@ -260,11 +274,13 @@ class DpcNode:
     bone: int = 0                                             # opcode 5 (+0x34)
     switch_instance: int = 0                                  # opcode 9 (+0x04)
     switch_state: int = 0                                     # opcode 9 (+0x07)
+    switch_extra: int = 0                                     # opcode 9 (+0x08 u32)
+    aux_node_id: int | None = None                            # relocated node ptr on op 3(+1C), 7/8(+0C), 9(+0C), 13(+08)
     scale_shift: int = DPC_DEFAULT_SHIFT                      # opcode 12 (+0x04)
     mesh: DpcMesh | None = None                               # opcode 0
     heightfield: DpcHeightfield | None = None                 # opcode 15
     zone_volumes: list[bytes] = field(default_factory=list)   # opcode 11 raw convex volume records
-    raw_payload: bytes = b""                                  # opcodes 6, 7, 8, 13 raw body
+    raw_payload: bytes = b""                                  # opcodes 6, 7, 8 (0x40/0x70), 13 (0x7C) raw body
     raw_offset: int = 0
 
     @property
@@ -280,15 +296,18 @@ class DpcNode:
 
 @dataclass
 class EvaluatedInstance:
-    """Mesh instance evaluated to root-space transform."""
+    """Mesh instance evaluated to root-space AND bone-local space."""
 
     node_id: int
     mesh: DpcMesh
-    rotation: np.ndarray        # float64 (3, 3)
-    translation: np.ndarray     # float64 (3,)
-    scale: float
+    rotation: np.ndarray                      # float64 (3, 3) world rotation
+    translation: np.ndarray                   # float64 (3,) world translation
+    scale: float                              # world scale
     shift: int
     bone_ancestors: tuple[int, ...] = ()
+    bone_local_rotation: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
+    bone_local_translation: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
+    bone_local_scale: float = 1.0
 
 
 @dataclass
@@ -333,7 +352,11 @@ class DpcFile:
         return self.nodes_by_opcode(OP_MESH)
 
     def heightfields(self) -> list[DpcHeightfield]:
-        return [n.heightfield for n in self.nodes.values() if n.opcode == OP_HEIGHTFIELD and n.heightfield is not None]
+        return [
+            n.heightfield
+            for n in self.nodes.values()
+            if n.opcode == OP_HEIGHTFIELD and n.heightfield is not None
+        ]
 
     def ids_by_opcode(self, opcode: int) -> dict[int, list[int]]:
         out: dict[int, list[int]] = {}
@@ -399,7 +422,6 @@ def rotation_matrix_to_fixed_columns(rot: np.ndarray) -> tuple[int, ...]:
     arr = np.asarray(rot, dtype=np.float64)
     if arr.shape != (3, 3):
         raise ValueError(f"Expected 3x3 matrix, got {arr.shape}")
-    # File stores transpose (columns as consecutive triples).
     cols = arr.T.reshape(9)
     return tuple(int(round(v * 4096.0)) for v in cols)
 
@@ -436,7 +458,9 @@ def parse_dpc(data: bytes) -> DpcFile:
     def at(ptr: int) -> int:
         off = (ptr - base) & ~3
         if not (0 <= off < len(data)):
-            raise ValueError(f"Pointer {ptr:#x} resolves outside file (offset {off:#x}, size {len(data):#x})")
+            raise ValueError(
+                f"Pointer {ptr:#x} resolves outside file (offset {off:#x}, size {len(data):#x})"
+            )
         return off
 
     roots_off = at(roots_ptr)
@@ -451,6 +475,7 @@ def parse_dpc(data: bytes) -> DpcFile:
     stack: list[tuple[int, int]] = [(ro, root_shift) for ro in reversed(root_offsets)]
     raw_children_map: dict[int, list[int]] = {}
     raw_lod_map: dict[int, list[tuple[int, int, int]]] = {}
+    raw_aux_ptr_map: dict[int, int] = {}
 
     while stack:
         o, sh = stack.pop()
@@ -459,8 +484,15 @@ def parse_dpc(data: bytes) -> DpcFile:
         op = data[o]
         if op not in _LAYOUT:
             raise ValueError(f"Bad hierarchy opcode {op} at {o:#x}")
-        offset_to_id[o] = -1  # assigned in sorted offset order below
+        offset_to_id[o] = -1
         node_shifts_by_off[o] = sh
+
+        # Capture relocated auxiliary pointer (matching `ow_dpc_fixup` in `src/hook/dpc.c`).
+        aux_off = _AUX_PTR_OFFSET.get(op)
+        if aux_off is not None and o + aux_off + 4 <= len(data):
+            raw_aux = u32(o + aux_off)
+            if raw_aux != 0:
+                raw_aux_ptr_map[o] = at(raw_aux)
 
         lay = _LAYOUT[op]
         kids: list[int] = []
@@ -499,11 +531,18 @@ def parse_dpc(data: bytes) -> DpcFile:
         op = data[o]
         sid = struct.unpack_from("<H", data, o + 2)[0]
         child_ids = [offset_to_id[c] for c in raw_children_map[o]]
+        aux_nid: int | None = None
+        if o in raw_aux_ptr_map:
+            aux_target = raw_aux_ptr_map[o]
+            if aux_target in offset_to_id:
+                aux_nid = offset_to_id[aux_target]
+
         node = DpcNode(
             node_id=nid,
             opcode=op,
             special_id=sid,
             children=child_ids,
+            aux_node_id=aux_nid,
             raw_offset=o,
         )
         if op in _HIDDEN_FLAG_OFFSET:
@@ -522,6 +561,7 @@ def parse_dpc(data: bytes) -> DpcFile:
         elif op == OP_ANIMATION:
             node.anim_type = data[o + 0x0A]
             node.anim_frame = data[o + 0x0C]
+            node.anim_raw_header = data[o + 4 : min(o + 0x20, len(data))]
         elif op == OP_TRANSLATION:
             node.translation = struct.unpack_from("<3i", data, o + 4)
         elif op == OP_TRANSFORM:
@@ -531,6 +571,7 @@ def parse_dpc(data: bytes) -> DpcFile:
         elif op == OP_SWITCH:
             node.switch_instance = struct.unpack_from("<H", data, o + 4)[0]
             node.switch_state = data[o + 7]
+            node.switch_extra = u32(o + 8)
         elif op == OP_ZONE:
             vol_count = data[o + 6]
             vol_ptrs = struct.unpack_from(f"<{vol_count}I", data, o + 0x10)
@@ -542,9 +583,14 @@ def parse_dpc(data: bytes) -> DpcFile:
         elif op == OP_SCALE:
             node.scale_shift = struct.unpack_from("<H", data, o + 4)[0]
         elif op == OP_VOLUME:
-            # Convex volume node: preserve raw payload up to 0x64 bytes (clamped to file)
-            node.raw_payload = data[o : min(o + 0x64, len(data))]
-        elif op in (OP_LEAF6, OP_LEAF7, OP_LEAF8):
+            # All GOG opcode-13 volumes are 0x7C bytes (0x1C header + 6*16 plane records).
+            node.raw_payload = data[o : min(o + 0x7C, len(data))]
+        elif op == OP_LEAF8:
+            # Opcode-8 collision nodes are 0x70 bytes when plane count at +4 > 3, else 0x40 bytes.
+            planes = data[o + 4] if o + 4 < len(data) else 0
+            leaf8_size = 0x70 if planes > 3 else 0x40
+            node.raw_payload = data[o : min(o + leaf8_size, len(data))]
+        elif op in (OP_LEAF6, OP_LEAF7):
             node.raw_payload = data[o : min(o + 0x10, len(data))]
         elif op == OP_HEIGHTFIELD:
             node.heightfield = _parse_heightfield(data, o, node_shifts_by_off[o], at, u32)
@@ -572,6 +618,7 @@ def _parse_mesh(data: bytes, o: int, base: int, at, u32) -> DpcMesh:
     p_off = at(u32(o + 0xC))
     poly_count = u32(o + 0x10)
     header_flags = u32(o + 0x14)
+    header_extra = u32(o + 0x18)
     sphere = struct.unpack_from("<4i", data, o + 0x1C)
 
     polygons: list[DpcPolygon] = []
@@ -595,6 +642,7 @@ def _parse_mesh(data: bytes, o: int, base: int, at, u32) -> DpcMesh:
         fog = (packed14 & 0x7F) >> 1
         shifted = (packed14 << 19) & 0xFFFFFFFF
         sort_bias = ((shifted - (1 << 32)) if (shifted & 0x80000000) else shifted) >> 26
+        packed14_extra = packed14 & 0xE001
 
         col_word0 = struct.unpack_from("<I", data, p + 0x18)[0]
         command = (col_word0 >> 24) & 0xFF
@@ -609,12 +657,15 @@ def _parse_mesh(data: bytes, o: int, base: int, at, u32) -> DpcMesh:
         uvs: list[tuple[int, int]] = []
         texture: int | None = None
         blend = 0
+        repeat_window = 0xE2000000
         if uv_count:
             uv_at = p + 0x18 + 4 * ((offsets13 >> 4) & 7)
             uvs = [struct.unpack_from("<2H", data, uv_at + 4 * i) for i in range(uv_count)]
             tex_word = struct.unpack_from("<H", data, uv_at + 4 * uv_count)[0]
             texture = tex_word & 0x1FF
             blend = (tex_word >> 12) & 3
+            if repeats and (uv_at + 4 * uv_count + 8 <= p + length * 4):
+                repeat_window = struct.unpack_from("<I", data, uv_at + 4 * uv_count + 4)[0]
 
         corner_normals: tuple[int, ...] | None = None
         if (command & CMD_SMOOTH) and color_count == 1 and n_off is not None:
@@ -644,10 +695,12 @@ def _parse_mesh(data: bytes, o: int, base: int, at, u32) -> DpcMesh:
                 lighting=lighting,
                 fog=fog,
                 sort_bias=sort_bias,
+                packed14_extra=packed14_extra,
                 uvs=uvs,
                 texture=texture,
                 blend=blend,
                 repeats=repeats,
+                repeat_window=repeat_window,
                 corner_normals=corner_normals,
             )
         )
@@ -679,6 +732,7 @@ def _parse_mesh(data: bytes, o: int, base: int, at, u32) -> DpcMesh:
         vertex_base_offset=v_off,
         normal_base_offset=n_off,
         header_flags=header_flags,
+        header_extra=header_extra,
     )
 
 
@@ -724,7 +778,6 @@ def _encode_polygon(poly: DpcPolygon) -> bytes:
     color_count = max(1, poly.colour_words)
 
     words: list[int] = []
-    # Colour word(s) at +0x18 (offset 0 relative to +0x18)
     cmd = poly.command & 0xFF
     if uv_count > 0:
         cmd |= CMD_TEXTURED
@@ -743,7 +796,7 @@ def _encode_polygon(poly: DpcPolygon) -> bytes:
         tex_word = 0x4000 | (int(poly.texture or 0) & 0x1FF) | ((int(poly.blend) & 3) << 12)
         words.append(tex_word)
         if poly.repeats:
-            words.append(0xE2000000)
+            words.append(int(poly.repeat_window) & 0xFFFFFFFF)
 
     normal_word_off = len(words)
     if (cmd & CMD_SMOOTH) and color_count == 1 and poly.corner_normals:
@@ -751,7 +804,6 @@ def _encode_polygon(poly: DpcPolygon) -> bytes:
         n_expected = 4 if (cmd & CMD_QUAD) else 3
         while len(cn) < n_expected:
             cn.append(cn[-1])
-        # Pack u16 pairs into u32 words
         packed_n = struct.pack(f"<{n_expected}H", *(int(x) & 0xFFFF for x in cn[:n_expected]))
         if len(packed_n) % 4:
             packed_n += b"\x00\x00"
@@ -761,7 +813,6 @@ def _encode_polygon(poly: DpcPolygon) -> bytes:
     if total_words > 255:
         raise ValueError(f"Polygon length {total_words} words exceeds u8 max 255")
 
-    # PlayStation GPU packet size hint (+0x03)
     is_quad = poly.poly_type == POLY_QUAD
     is_smooth = bool(cmd & CMD_SMOOTH)
     if uv_count > 0:
@@ -770,13 +821,15 @@ def _encode_polygon(poly: DpcPolygon) -> bytes:
         gpu_pkt = (8 if is_quad else 6) if is_smooth else (5 if is_quad else 4)
 
     b0 = (uv_count & 0x7F) | (0x80 if (poly.repeats and uv_count > 0) else 0)
-    b12 = (poly.poly_type & 7) | ((poly.lighting & 7) << 3)
-    if uv_count > 0:
-        b12 |= 0x80
-    if is_smooth or uv_count == 0:
-        b12 |= 0x40
+    # Upper 2 bits of +0x12 across all 96 GOG DPCs: 1 + textured + smooth (0x40/0x80/0xC0).
+    hi_bits = (1 + (1 if uv_count > 0 else 0) + (1 if is_smooth else 0)) << 6
+    b12 = (poly.poly_type & 7) | ((poly.lighting & 7) << 3) | hi_bits
     b13 = ((uv_word_off & 7) << 4) | (normal_word_off & 0xF)
-    packed14 = ((poly.fog & 0x3F) << 1) | ((poly.sort_bias & 0x3F) << 7)
+    packed14 = (
+        ((poly.fog & 0x3F) << 1)
+        | ((poly.sort_bias & 0x3F) << 7)
+        | (poly.packed14_extra & 0xE001)
+    )
 
     header = struct.pack(
         "<BBBB4H3hBBHH",
@@ -796,7 +849,13 @@ def _encode_polygon(poly: DpcPolygon) -> bytes:
 
 
 def write_dpc(dpc: DpcFile) -> bytes:
-    """Serialize a `DpcFile` into a valid, pointer-relocated binary `.DPC` buffer."""
+    """Serialize a `DpcFile` into a valid, pointer-relocated binary `.DPC` buffer.
+
+    Every pointer touched by `ow_dpc_fixup` (`src/hook/dpc.c`) — including mesh
+    buffers, child lists, LOD records, zone volumes, heightfield grids, and
+    auxiliary node pointers on opcodes 3 (`+0x1C`), 7/8 (`+0x0C`), 9 (`+0x0C`),
+    and 13 (`+0x08`) — is relocated cleanly relative to `dpc.base`.
+    """
     base = dpc.base or DPC_DEFAULT_BASE
     timestamp = dpc.timestamp or int(time.time())
 
@@ -817,8 +876,6 @@ def write_dpc(dpc: DpcFile) -> bytes:
     # Reserve 0x18-byte file header
     buf.extend(b"\x00" * 0x18)
 
-    # First emit mesh payload blocks (vertices, normals, polygons), heightfield grids,
-    # and zone volumes so we know their pointers before laying out nodes.
     mesh_ptrs: dict[int, tuple[int, int, int, int]] = {}
     hf_ptrs: dict[int, int] = {}
     zone_vol_ptrs: dict[int, list[int]] = {}
@@ -844,7 +901,6 @@ def write_dpc(dpc: DpcFile) -> bytes:
                 n_padded[:, :3] = n_arr
                 n_ptr = alloc(n_padded.tobytes())
             else:
-                # Out-of-file sentinel matching retail flat-shaded meshes
                 n_ptr = 0xFFFFFFFF
 
             poly_blob = b"".join(_encode_polygon(poly) for poly in mesh.polygons)
@@ -906,7 +962,15 @@ def write_dpc(dpc: DpcFile) -> bytes:
             size = 0x08 + 4 * len(node.children)
         elif op == OP_HEIGHTFIELD:
             size = 0x0C + 4 * len(node.children)
-        elif op in (OP_LEAF6, OP_LEAF7, OP_LEAF8, OP_VOLUME):
+        elif op == OP_VOLUME:
+            size = max(0x7C, len(node.raw_payload))
+            size = (size + 3) & ~3
+        elif op == OP_LEAF8:
+            planes = node.raw_payload[4] if len(node.raw_payload) > 4 else 0
+            min_sz = 0x70 if planes > 3 else 0x40
+            size = max(min_sz, len(node.raw_payload))
+            size = (size + 3) & ~3
+        elif op in (OP_LEAF6, OP_LEAF7):
             size = max(16, len(node.raw_payload))
             size = (size + 3) & ~3
         else:
@@ -923,7 +987,7 @@ def write_dpc(dpc: DpcFile) -> bytes:
 
     def ptr_of(nid: int) -> int:
         if nid not in node_offsets:
-            raise ValueError(f"Child node id {nid} does not exist in DpcFile")
+            raise ValueError(f"Referenced node id {nid} does not exist in DpcFile")
         return base + node_offsets[nid]
 
     # Populate each node in place.
@@ -949,7 +1013,7 @@ def write_dpc(dpc: DpcFile) -> bytes:
                 p_ptr,
                 p_cnt,
                 mesh.header_flags,
-                0,
+                mesh.header_extra,
                 *mesh.sphere,
             )
         elif op == OP_GROUP:
@@ -987,9 +1051,14 @@ def write_dpc(dpc: DpcFile) -> bytes:
             if len(node.children) > 255:
                 raise ValueError(f"Animation node {nid} has {len(node.children)} children (max 255)")
             struct.pack_into("<BBH", buf, o, OP_ANIMATION, 0x09, sid)
+            if node.anim_raw_header:
+                hdr_slice = node.anim_raw_header[:28]
+                buf[o + 4 : o + 4 + len(hdr_slice)] = hdr_slice
             buf[o + 0x0A] = node.anim_type & 0xFF
             buf[o + 0x0B] = len(node.children)
             buf[o + 0x0C] = node.anim_frame & 0xFF
+            aux_val = ptr_of(node.aux_node_id) if node.aux_node_id is not None else 0
+            struct.pack_into("<I", buf, o + 0x1C, aux_val)
             for i, cid in enumerate(node.children):
                 struct.pack_into("<I", buf, o + 0x20 + 4 * i, ptr_of(cid))
         elif op == OP_TRANSLATION:
@@ -1030,6 +1099,7 @@ def write_dpc(dpc: DpcFile) -> bytes:
         elif op == OP_SWITCH:
             if len(node.children) > 255:
                 raise ValueError(f"Switch node {nid} has {len(node.children)} children (max 255)")
+            aux_val = ptr_of(node.aux_node_id) if node.aux_node_id is not None else 0
             struct.pack_into(
                 "<BBHHBBII",
                 buf,
@@ -1040,8 +1110,8 @@ def write_dpc(dpc: DpcFile) -> bytes:
                 node.switch_instance & 0xFFFF,
                 len(node.children),
                 node.switch_state & 0xFF,
-                0,
-                0,
+                node.switch_extra & 0xFFFFFFFF,
+                aux_val,
             )
             for i, cid in enumerate(node.children):
                 struct.pack_into("<I", buf, o + 0x10 + 4 * i, ptr_of(cid))
@@ -1102,10 +1172,19 @@ def write_dpc(dpc: DpcFile) -> bytes:
             if raw:
                 buf[o : o + len(raw)] = raw
             buf[o] = op
+            # Ensure visited mark is never pre-set to 0xFE so ow_dpc_fixup always processes it.
+            if buf[o + 1] == 0xFE:
+                buf[o + 1] = 0x00
             struct.pack_into("<H", buf, o + 2, sid)
+            aux_off = _AUX_PTR_OFFSET.get(op)
+            if aux_off is not None:
+                aux_val = ptr_of(node.aux_node_id) if node.aux_node_id is not None else 0
+                struct.pack_into("<I", buf, o + aux_off, aux_val)
 
     # Emit root list
-    root_list_blob = struct.pack(f"<I{len(dpc.roots)}I", len(dpc.roots), *(ptr_of(r) for r in dpc.roots))
+    root_list_blob = struct.pack(
+        f"<I{len(dpc.roots)}I", len(dpc.roots), *(ptr_of(r) for r in dpc.roots)
+    )
     roots_ptr = alloc(root_list_blob)
 
     # Write 0x18-byte file header
@@ -1131,7 +1210,7 @@ def evaluate_instances(
     include_hidden: bool = False,
     all_lod_bands: bool = False,
 ) -> list[EvaluatedInstance]:
-    """Walk the `.DPC` hierarchy and evaluate visible mesh instances in root space.
+    """Walk the `.DPC` hierarchy and evaluate visible mesh instances in root AND bone-local space.
 
     Matches `render_hierarchy` (`0x4DDB1C`) and `motion_apply` (`0x4159AC`).
     `pose` may be `{"angles": {bone: (ax, ay, az)}, "root": (rx, ry, rz)}`.
@@ -1139,12 +1218,16 @@ def evaluate_instances(
     ident = np.eye(3, dtype=np.float64)
     zero = np.zeros(3, dtype=np.float64)
     out: list[EvaluatedInstance] = []
-    stack: list[tuple[int, np.ndarray, np.ndarray, float, int, tuple[int, ...]]] = [
-        (rid, ident, zero, 1.0, dpc.root_shift, ()) for rid in reversed(dpc.roots)
+    # (nid, w_rot, w_move, w_scale, shift, bones, b_rot, b_move, b_scale)
+    stack: list[
+        tuple[int, np.ndarray, np.ndarray, float, int, tuple[int, ...], np.ndarray, np.ndarray, float]
+    ] = [
+        (rid, ident, zero, 1.0, dpc.root_shift, (), ident, zero, 1.0)
+        for rid in reversed(dpc.roots)
     ]
 
     while stack:
-        nid, rot, move, scale, shift, bones = stack.pop()
+        nid, rot, move, scale, shift, bones, brot, bmove, bscale = stack.pop()
         node = dpc.nodes[nid]
         if not include_hidden and node.is_hidden:
             continue
@@ -1160,6 +1243,9 @@ def evaluate_instances(
                         scale=scale,
                         shift=shift,
                         bone_ancestors=bones,
+                        bone_local_rotation=brot,
+                        bone_local_translation=bmove,
+                        bone_local_scale=bscale,
                     )
                 )
             continue
@@ -1170,6 +1256,9 @@ def evaluate_instances(
         next_scale = scale
         next_shift = shift
         next_bones = bones
+        next_brot = brot
+        next_bmove = bmove
+        next_bscale = bscale
 
         if op == OP_LOD:
             if node.lod_bands and not all_lod_bands:
@@ -1184,11 +1273,14 @@ def evaluate_instances(
         elif op == OP_ZONE:
             kids = kids[1:2] if inside else kids[:1]
         elif op == OP_SCALE:
-            next_scale = scale * (2.0 ** (shift - node.scale_shift))
+            factor = 2.0 ** (shift - node.scale_shift)
+            next_scale = scale * factor
+            next_bscale = bscale * factor
             next_shift = node.scale_shift
         elif op == OP_TRANSLATION:
             t = np.array(node.translation, dtype=np.float64)
             next_move = move + scale * (rot @ t)
+            next_bmove = bmove + bscale * (brot @ t)
         elif op == OP_TRANSFORM:
             t = np.array(node.translation, dtype=np.float64)
             local = node.rotation_matrix()
@@ -1201,9 +1293,18 @@ def evaluate_instances(
             next_rot = rot @ local
             if bone > 0:
                 next_bones = bones + (bone,)
+                # Reset local accumulator right below this bone transform
+                next_brot = ident
+                next_bmove = zero
+                next_bscale = 1.0
+            else:
+                next_bmove = bmove + bscale * (brot @ t)
+                next_brot = brot @ local
 
         for cid in reversed(kids):
-            stack.append((cid, next_rot, next_move, next_scale, next_shift, next_bones))
+            stack.append(
+                (cid, next_rot, next_move, next_scale, next_shift, next_bones, next_brot, next_bmove, next_bscale)
+            )
     return out
 
 
@@ -1357,7 +1458,6 @@ def build_simple_mesh_dpc(
     for f_idx, f in enumerate(face_list):
         if len(f) not in (3, 4):
             raise ValueError(f"Face {f_idx} must have 3 or 4 vertices, got {len(f)}")
-        # Compute Outwars CW order & face normal from CCW input vertices
         pts = v_arr[list(f)].astype(np.float64)
         e1 = pts[1] - pts[0]
         e2 = pts[2] - pts[0]
@@ -1370,19 +1470,25 @@ def build_simple_mesh_dpc(
         n_fixed = tuple(int(round(c * 4096.0)) for c in n)
 
         if len(f) == 3:
-            # CCW (0, 1, 2) -> Outwars CW slots (0, 2, 1, 0)
             cw_slots = (int(f[0]), int(f[2]), int(f[1]), 0)
             kind = POLY_TRIANGLE
             cmd = 0x20 | (CMD_TEXTURED if texture_index is not None else 0)
             uv_src = uv_list[f_idx]
-            uvs = [uv_src[0], uv_src[2], uv_src[1]] if uv_src else ([(0, 0), (31, 0), (31, 31)] if texture_index is not None else [])
+            uvs = (
+                [uv_src[0], uv_src[2], uv_src[1]]
+                if uv_src
+                else ([(0, 0), (31, 0), (31, 31)] if texture_index is not None else [])
+            )
         else:
-            # CCW (0, 1, 2, 3) -> Outwars CW slots (0, 3, 2, 1)
             cw_slots = (int(f[0]), int(f[3]), int(f[2]), int(f[1]))
             kind = POLY_QUAD
             cmd = 0x20 | CMD_QUAD | (CMD_TEXTURED if texture_index is not None else 0)
             uv_src = uv_list[f_idx]
-            uvs = [uv_src[0], uv_src[3], uv_src[2], uv_src[1]] if uv_src else ([(0, 0), (0, 31), (31, 31), (31, 0)] if texture_index is not None else [])
+            uvs = (
+                [uv_src[0], uv_src[3], uv_src[2], uv_src[1]]
+                if uv_src
+                else ([(0, 0), (0, 31), (31, 31), (31, 0)] if texture_index is not None else [])
+            )
 
         polygons.append(
             DpcPolygon(

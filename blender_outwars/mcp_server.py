@@ -52,6 +52,7 @@ from .core import (
     parse_dpc,
     parse_mc,
     parse_tpc,
+    validate_extension_zip,
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -664,17 +665,7 @@ class OutwarsMcpService:
     def _tool_validate_package(self, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("extension_zip"):
             zp = self.resolve_input(args["extension_zip"], allowed_suffixes=(".zip",))
-            # Import validator without requiring tools/ on sys.path by locating sibling tools/build_extension.py
-            import importlib.util
-
-            tool_script = Path(__file__).resolve().parents[1] / "tools" / "build_extension.py"
-            if not tool_script.is_file():
-                raise ValueError("Extension validator script not found alongside package")
-            spec = importlib.util.spec_from_file_location("_ow_build_ext", tool_script)
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            validation = mod.validate_extension_zip(zp)
+            validation = validate_extension_zip(zp)
             return {
                 "status": "passed" if validation["valid"] else "validation_failed",
                 "kind": "blender_extension",
@@ -816,27 +807,74 @@ def handle_jsonrpc_request(service: OutwarsMcpService, msg: dict[str, Any]) -> d
     }
 
 
+def _read_exact_bytes(stream: Any, byte_count: int) -> bytes:
+    """Read exactly `byte_count` UTF-8 bytes from a binary stream (handling short reads)."""
+    chunks = bytearray()
+    remaining = byte_count
+    while remaining > 0:
+        part = stream.read(remaining)
+        if not part:
+            break
+        chunks.extend(part)
+        remaining -= len(part)
+    return bytes(chunks)
+
+
+def _read_exact_utf8_text(stream: Any, byte_count: int) -> str:
+    """Read characters whose UTF-8 encoding sums to `byte_count` bytes from a pure text stream."""
+    out: list[str] = []
+    seen = 0
+    while seen < byte_count:
+        ch = stream.read(1)
+        if not ch:
+            break
+        out.append(ch)
+        seen += len(ch.encode("utf-8"))
+    return "".join(out)
+
+
 def serve_stdio(service: OutwarsMcpService, stdin=None, stdout=None) -> int:
-    """Run the JSON-RPC 2.0 / MCP stdio message loop (newline-delimited JSON)."""
+    """Run the JSON-RPC 2.0 / MCP stdio message loop.
+
+    Supports both newline-delimited JSON-RPC 2.0 AND byte-exact UTF-8
+    `Content-Length:` framed JSON-RPC messages (reading binary `stdin.buffer`
+    when present so multi-byte UTF-8 payloads never miscount length).
+    """
     inp = stdin if stdin is not None else sys.stdin
     out = stdout if stdout is not None else sys.stdout
+    bin_in = getattr(inp, "buffer", None)
+    bin_out = getattr(out, "buffer", None)
 
     while True:
-        line = inp.readline()
-        if not line:
-            break
+        if bin_in is not None:
+            raw_line = bin_in.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace")
+        else:
+            line = inp.readline()
+            if not line:
+                break
+
         stripped = line.strip()
         if not stripped:
             continue
-        # Support optional Content-Length LSP-style framing if sent by a client.
+
         if stripped.lower().startswith("content-length:"):
             length = int(stripped.split(":", 1)[1].strip())
             while True:
-                hdr = inp.readline()
-                if not hdr or hdr.strip() == "":
-                    break
-            body = inp.read(length)
-            raw_json = body
+                if bin_in is not None:
+                    hdr_raw = bin_in.readline()
+                    if not hdr_raw or hdr_raw.strip() == b"":
+                        break
+                else:
+                    hdr = inp.readline()
+                    if not hdr or hdr.strip() == "":
+                        break
+            if bin_in is not None:
+                raw_json = _read_exact_bytes(bin_in, length).decode("utf-8")
+            else:
+                raw_json = _read_exact_utf8_text(inp, length)
             use_content_length = True
         else:
             raw_json = stripped
@@ -854,12 +892,17 @@ def serve_stdio(service: OutwarsMcpService, stdin=None, stdout=None) -> int:
             resp = handle_jsonrpc_request(service, msg)
 
         if resp is not None:
-            encoded = json.dumps(resp, separators=(",", ":"), ensure_ascii=True)
+            encoded_bytes = json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             if use_content_length:
-                out.write(f"Content-Length: {len(encoded.encode('utf-8'))}\r\n\r\n{encoded}")
+                frame = f"Content-Length: {len(encoded_bytes)}\r\n\r\n".encode("ascii") + encoded_bytes
             else:
-                out.write(encoded + "\n")
-            out.flush()
+                frame = encoded_bytes + b"\n"
+            if bin_out is not None:
+                bin_out.write(frame)
+                bin_out.flush()
+            else:
+                out.write(frame.decode("utf-8"))
+                out.flush()
     return 0
 
 

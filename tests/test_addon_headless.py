@@ -12,8 +12,21 @@ import numpy as np
 
 from blender_outwars import addon
 from blender_outwars.addon.dpc_io import export_blender_to_dpc, import_dpc_to_blender
-from blender_outwars.addon.motion_io import export_blender_action_to_mc, import_motion_to_blender
-from blender_outwars.core import parse_dpc, parse_mc, parse_tpc, write_dpc, write_mc, write_tpc
+from blender_outwars.addon.motion_io import (
+    BLENDER_EULER_ORDER,
+    blender_yxz_to_matrix,
+    export_blender_action_to_mc,
+    import_motion_to_blender,
+)
+from blender_outwars.core import (
+    angles_to_rotation_matrix,
+    parse_dpc,
+    parse_mc,
+    parse_tpc,
+    write_dpc,
+    write_mc,
+    write_tpc,
+)
 from tests.test_core_formats import make_synthetic_motion, make_synthetic_rigged_dpc, make_synthetic_tpc
 
 
@@ -179,6 +192,7 @@ class _FakeEditBone(dict):
         self.parent = None
         self.head = (0.0, 0.0, 0.0)
         self.tail = (0.0, 0.25, 0.0)
+        self.roll = 0.0
 
 
 class _FakeEditBones(list):
@@ -349,6 +363,16 @@ class TestAddonHeadless(unittest.TestCase):
     def test_core_and_audits_do_not_require_bpy(self) -> None:
         self.assertNotIn("bpy", sys.modules)
 
+    def test_blender_yxz_euler_matches_outwars_matrix(self) -> None:
+        import math
+
+        rad = (2.0 * math.pi) / 4096.0
+        for ax, ay, az in ((500, 700, 900), (-1024, 333, 1500), (0, 2047, -512)):
+            r_ow = angles_to_rotation_matrix(ax, ay, az)
+            r_bl = blender_yxz_to_matrix(-ax * rad, -ay * rad, -az * rad)
+            err = float(np.linalg.norm(r_ow - r_bl))
+            self.assertLess(err, 1e-14, f"Euler mismatch for {(ax, ay, az)}: {err}")
+
     def test_register_unregister_and_scene_roundtrip_with_mock_bpy(self) -> None:
         fake_bpy, context, registered, m_imp, m_exp = make_fake_bpy()
         addon.register(bpy_module=fake_bpy)
@@ -387,9 +411,19 @@ class TestAddonHeadless(unittest.TestCase):
                 m_imp_res = import_motion_to_blender(context, mc_in, dpc_in)
                 self.assertEqual(m_imp_res["bones"], 2)
                 self.assertEqual(m_imp_res["frames"], 6)
+                self.assertEqual(m_imp_res["euler_order"], BLENDER_EULER_ORDER)
+
+                arm_obj = context.view_layer.objects.active
+                # Verify pose bones use YXZ and edit bones stay axis-aligned +Y with roll=0
+                for pb in arm_obj.pose.bones:
+                    self.assertEqual(pb.rotation_mode, "YXZ")
+                for eb in arm_obj.data.edit_bones:
+                    self.assertAlmostEqual(eb.head[0], eb.tail[0], places=6)
+                    self.assertAlmostEqual(eb.head[2], eb.tail[2], places=6)
+                    self.assertGreater(eb.tail[1], eb.head[1])
+                    self.assertEqual(eb.roll, 0.0)
 
                 mc_out = tdp / "exported.mc"
-                arm_obj = context.view_layer.objects.active
                 m_exp_res = export_blender_action_to_mc(
                     context, arm_obj, mc_out, frame_start=1, frame_end=6
                 )

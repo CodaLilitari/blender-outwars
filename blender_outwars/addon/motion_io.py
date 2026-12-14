@@ -1,5 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Blender 4.2+ `bpy` Armature & Action import/export for Outwars `.MC` / `motion.ff`."""
+"""Blender 4.2+ `bpy` Armature & Action import/export for Outwars `.MC` / `motion.ff`.
+
+Math notes:
+- Outwars `angles_to_rotation_matrix(ax, ay, az)` applies `Rz(-az) @ Rx(-ax) @ Ry(-ay)`
+  in Y-up skeleton space below the bone-0 fixer node.
+- In Blender, `Euler((rx, ry, rz), 'YXZ')` multiplies as `Rz(rz) @ Rx(rx) @ Ry(ry)`, so
+  `pb.rotation_mode = 'YXZ'` with `(-ax_rad, -ay_rad, -az_rad)` reproduces Outwars's
+  rotation matrix to machine precision (`~1e-16`), provided edit bones remain axis-aligned
+  along `+Y` with `roll = 0.0` (matching Blender's BVH importer).
+- The Armature object itself receives the bone-0 fixer's accumulated world transform
+  (`fixer_rotation`, `fixer_translation * unit_scale`, `fixer_scale`), aligning the rig
+  in exact Z-up world position, orientation, and scale with `dpc_io.py`'s imported meshes.
+"""
 from __future__ import annotations
 
 import math
@@ -10,15 +22,30 @@ import numpy as np
 
 from ..core.dpc import parse_dpc
 from ..core.ff import FfArchive
+from ..core.gltf import _mat3_to_quat_xyzw
 from ..core.motion import (
     MC_VECTORS,
     MotionFile,
     ROOT_Y_OFFSET,
     SkeletonBone,
-    extract_skeleton,
+    extract_skeleton_info,
     parse_mc,
     write_mc,
 )
+
+# Exact Blender rotation mode matching Outwars `Rz(-z) @ Rx(-x) @ Ry(-y)`.
+BLENDER_EULER_ORDER = "YXZ"
+
+
+def blender_yxz_to_matrix(rx: float, ry: float, rz: float) -> np.ndarray:
+    """Reference 3x3 rotation matrix for Blender `Euler((rx, ry, rz), 'YXZ') = Rz(rz) @ Rx(rx) @ Ry(ry)`."""
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rx_m = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+    ry_m = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+    rz_m = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz_m @ rx_m @ ry_m
 
 
 def _require_bpy():
@@ -43,9 +70,10 @@ def import_motion_to_blender(
     bpy = _require_bpy()
     dp = Path(dpc_path)
     dpc = parse_dpc(dp.read_bytes())
-    bones = extract_skeleton(dpc)
-    if not bones:
+    skel_info = extract_skeleton_info(dpc)
+    if skel_info is None or not skel_info.bones:
         raise ValueError(f"{dp.name} has no marine bone hierarchy (no bone-0 fixer)")
+    bones = skel_info.bones
 
     mp = Path(motion_path)
     if mp.suffix.lower() == ".ff":
@@ -60,6 +88,27 @@ def import_motion_to_blender(
     arm_data = bpy.data.armatures.new(arm_name)
     arm_obj = bpy.data.objects.new(arm_name, arm_data)
     arm_obj["outwars_unit_scale"] = float(unit_scale)
+    arm_obj["outwars_fixer_scale"] = float(skel_info.fixer_scale)
+
+    # Align the Armature object to Z-up + fixer world transform matching `dpc_io.py`.
+    f_trans = skel_info.fixer_translation * unit_scale
+    f_scale = float(skel_info.fixer_scale)
+    qx, qy, qz, qw = _mat3_to_quat_xyzw(skel_info.fixer_rotation)
+    if hasattr(arm_obj, "location"):
+        arm_obj.location = (float(f_trans[0]), float(f_trans[1]), float(f_trans[2]))
+    if hasattr(arm_obj, "rotation_mode"):
+        arm_obj.rotation_mode = "QUATERNION"
+    if hasattr(arm_obj, "rotation_quaternion"):
+        # Blender quaternion order is (w, x, y, z)
+        arm_obj.rotation_quaternion = (qw, qx, qy, qz)
+    if hasattr(arm_obj, "scale"):
+        arm_obj.scale = (f_scale, f_scale, f_scale)
+    if hasattr(arm_obj, "matrix_world"):
+        mat4 = np.eye(4, dtype=np.float64)
+        mat4[:3, :3] = skel_info.fixer_rotation * f_scale
+        mat4[:3, 3] = f_trans
+        arm_obj.matrix_world = mat4
+
     context.scene.collection.objects.link(arm_obj)
     context.view_layer.objects.active = arm_obj
 
@@ -80,14 +129,19 @@ def import_motion_to_blender(
             head = world_heads[sb.parent] + off
             eb.parent = edit_bones[sb.parent]
         world_heads[sb.bone] = head
+
+        # Keep every edit bone strictly axis-aligned along +Y (roll = 0) so each bone's
+        # local rest basis is identity (X, Y, Z) and YXZ pose rotations match Outwars exactly!
         kids = by_parent.get(sb.bone, [])
         if kids:
-            first_child_off = np.array(kids[0].offset, dtype=np.float64) * unit_scale
-            tail = head + (first_child_off if np.linalg.norm(first_child_off) > 1e-4 else np.array([0.0, 0.25, 0.0]))
+            child_len = float(np.linalg.norm(np.array(kids[0].offset, dtype=np.float64) * unit_scale))
+            bone_len = max(0.05, child_len)
         else:
-            tail = head + np.array([0.0, 0.25, 0.0])
-        eb.head = tuple(float(c) for c in head)
-        eb.tail = tuple(float(c) for c in tail)
+            bone_len = max(0.05, 100.0 * unit_scale)
+        eb.head = (float(head[0]), float(head[1]), float(head[2]))
+        eb.tail = (float(head[0]), float(head[1] + bone_len), float(head[2]))
+        if hasattr(eb, "roll"):
+            eb.roll = 0.0
         edit_bones[sb.bone] = eb
 
     bpy.ops.object.mode_set(mode="POSE")
@@ -101,7 +155,7 @@ def import_motion_to_blender(
 
     for sb in bones:
         pb = arm_obj.pose.bones[f"bone{sb.bone}"]
-        pb.rotation_mode = "ZXY"
+        pb.rotation_mode = BLENDER_EULER_ORDER
 
     for f in range(motion.frame_count):
         frame_num = f + 1
@@ -122,6 +176,8 @@ def import_motion_to_blender(
         "action": action.name,
         "bones": len(bones),
         "frames": motion.frame_count,
+        "euler_order": BLENDER_EULER_ORDER,
+        "fixer_scale": f_scale,
     }
 
 
@@ -138,7 +194,9 @@ def export_blender_action_to_mc(
     if armature_obj is None or getattr(armature_obj, "type", None) != "ARMATURE":
         raise ValueError("Select an ARMATURE object to export a .mc animation")
 
-    scale = float(unit_scale if unit_scale is not None else armature_obj.get("outwars_unit_scale", 1.0 / 32.0))
+    scale = float(
+        unit_scale if unit_scale is not None else armature_obj.get("outwars_unit_scale", 1.0 / 32.0)
+    )
     inv_scale = 1.0 / scale if scale else 1.0
     f0 = int(frame_start if frame_start is not None else context.scene.frame_start)
     f1 = int(frame_end if frame_end is not None else context.scene.frame_end)
@@ -179,6 +237,10 @@ def export_blender_action_to_mc(
                         max(-32768, min(32767, rz)),
                     )
                 eul = pb.rotation_euler
+                if getattr(pb, "rotation_mode", BLENDER_EULER_ORDER) != BLENDER_EULER_ORDER and hasattr(
+                    eul, "to_matrix"
+                ):
+                    eul = eul.to_matrix().to_euler(BLENDER_EULER_ORDER)
                 frames[idx, bone_id] = (
                     to_4096(float(eul[0])),
                     to_4096(float(eul[1])),
